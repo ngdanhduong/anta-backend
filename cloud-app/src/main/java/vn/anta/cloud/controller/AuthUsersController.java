@@ -6,6 +6,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.ObjectMapper;
+import vn.anta.cloud.security.DevToolsGuard;
 import vn.anta.cloud.service.EmailService;
 import vn.anta.cloud.store.AntaStore;
 
@@ -15,6 +16,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
@@ -24,14 +26,19 @@ import java.util.*;
 @RequestMapping("/api/v1")
 public class AuthUsersController {
 
+    private static final int MAX_OTP_ATTEMPTS = 5;
+    private static final SecureRandom SECURE_RANDOM = new SecureRandom();
+
     private final AntaStore store;
     private final EmailService emailService;
+    private final DevToolsGuard devTools;
     private final ObjectMapper mapper = new ObjectMapper();
     private final HttpClient httpClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
 
-    public AuthUsersController(AntaStore store, EmailService emailService) {
+    public AuthUsersController(AntaStore store, EmailService emailService, DevToolsGuard devTools) {
         this.store = store;
         this.emailService = emailService;
+        this.devTools = devTools;
     }
 
     @GetMapping({"/public/config", "/config"})
@@ -43,7 +50,7 @@ public class AuthUsersController {
         Map<String, Object> cfg = new LinkedHashMap<>();
         cfg.put("googleClientId", googleClientId);
         cfg.put("feedbackEmail", "hotro@anta.vn");
-        cfg.put("features", Map.of("sandboxPayment", true));
+        cfg.put("features", Map.of("sandboxPayment", devTools.isEnabled()));
         return Map.of("data", cfg);
     }
 
@@ -64,7 +71,7 @@ public class AuthUsersController {
         String identifier = req != null ? Objects.toString(req.get("identifier"), "").trim() : "";
         String purpose = req != null ? Objects.toString(req.get("purpose"), "register") : "register";
         String challengeId = "challenge-" + UUID.randomUUID();
-        String code = String.format("%06d", new Random().nextInt(1_000_000));
+        String code = String.format("%06d", SECURE_RANDOM.nextInt(1_000_000));
         Instant expiresAt = Instant.now().plus(15, ChronoUnit.MINUTES);
         store.saveOtpChallenge(challengeId, identifier, code, expiresAt);
 
@@ -79,7 +86,12 @@ public class AuthUsersController {
     }
 
     @GetMapping("/dev/otp/{challengeId}")
-    public ResponseEntity<Map<String, Object>> getDevOtp(@PathVariable String challengeId) {
+    public ResponseEntity<Map<String, Object>> getDevOtp(
+            @RequestHeader(value = DevToolsGuard.HEADER_DEV_KEY, required = false) String devKey,
+            @PathVariable String challengeId
+    ) {
+        ResponseEntity<Map<String, Object>> denied = devTools.checkAccess(devKey);
+        if (denied != null) return denied;
         AntaStore.OtpRecord otp = store.findOtpChallenge(challengeId);
         if (otp == null) {
             return AntaStore.error(HttpStatus.NOT_FOUND, "NOT_FOUND", "Mã thử nghiệm không tồn tại hoặc đã hết hạn");
@@ -95,8 +107,15 @@ public class AuthUsersController {
         if (otp == null) {
             return AntaStore.error(HttpStatus.BAD_REQUEST, "OTP_EXPIRED", "Phiên xác thực đã hết hạn");
         }
-        if (!otp.code().equals(code)) {
+        if (!DevToolsGuard.constantTimeEquals(otp.code(), code)) {
+            boolean lockedOut = store.recordFailedOtpAttempt(challengeId, MAX_OTP_ATTEMPTS);
+            if (lockedOut) {
+                return AntaStore.error(HttpStatus.TOO_MANY_REQUESTS, "OTP_TOO_MANY_ATTEMPTS", "Nhập sai quá nhiều lần, vui lòng yêu cầu mã mới");
+            }
             return AntaStore.error(HttpStatus.BAD_REQUEST, "OTP_INVALID", "Mã xác thực không chính xác");
+        }
+        if (!store.consumeOtpChallenge(challengeId)) {
+            return AntaStore.error(HttpStatus.BAD_REQUEST, "OTP_EXPIRED", "Phiên xác thực đã được sử dụng hoặc hết hạn");
         }
         String token = "verify-token-" + UUID.randomUUID();
         store.saveVerificationToken(token, otp.identifier());
@@ -185,7 +204,7 @@ public class AuthUsersController {
         String identifier = req != null ? Objects.toString(req.get("identifier"), "").trim() : "";
         String password = req != null ? Objects.toString(req.get("password"), "") : "";
         String vToken = req != null ? Objects.toString(req.get("verificationToken"), "") : "";
-        if (!store.consumeVerificationToken(vToken)) {
+        if (!store.consumeVerificationToken(vToken, identifier)) {
             return AntaStore.error(HttpStatus.BAD_REQUEST, "INVALID_VERIFICATION_TOKEN", "Mã xác thực không hợp lệ");
         }
         AntaStore.UserRecord old = store.findUserByIdentifier(identifier);

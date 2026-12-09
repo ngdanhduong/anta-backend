@@ -32,8 +32,11 @@ CREATE TABLE IF NOT EXISTS otp_challenges (
     challenge_id VARCHAR(64) PRIMARY KEY,
     identifier VARCHAR(255) NOT NULL,
     code VARCHAR(16) NOT NULL,
-    expires_at_ms BIGINT NOT NULL
+    expires_at_ms BIGINT NOT NULL,
+    attempts INT NOT NULL DEFAULT 0
 );
+
+ALTER TABLE otp_challenges ADD COLUMN IF NOT EXISTS attempts INT NOT NULL DEFAULT 0;
 
 CREATE TABLE IF NOT EXISTS verification_tokens (
     token VARCHAR(128) PRIMARY KEY,
@@ -178,3 +181,6 @@ CREATE TABLE IF NOT EXISTS custom_yards (
 );
 
 CREATE INDEX IF NOT EXISTS idx_custom_yards_branch ON custom_yards(branch_id, created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_booking_holds_yard_time ON booking_holds(yard_id, expires_at_ms, starts_at_ms, ends_at_ms);
+CREATE INDEX IF NOT EXISTS idx_bookings_yard_time ON bookings(yard_id, status, starts_at_ms, ends_at_ms);
+CREATE INDEX IF NOT EXISTS idx_court_blocks_yard_time ON court_blocks(yard_id, starts_at_ms, ends_at_ms);

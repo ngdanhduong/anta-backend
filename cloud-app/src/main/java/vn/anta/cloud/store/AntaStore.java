@@ -8,13 +8,18 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionStatus;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.ObjectMapper;
 
+import javax.sql.DataSource;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.sql.Connection;
 import java.text.Normalizer;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -22,6 +27,8 @@ import java.time.ZoneId;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Function;
 
 /**
  * Persistent store backed by PostgreSQL (or H2 in PostgreSQL mode for local dev) via JdbcTemplate,
@@ -34,8 +41,10 @@ public class AntaStore {
 
     public record UserRecord(String id, String identifier, String displayName, String passwordHash, boolean passwordLogin, String status, Instant createdAt) {}
     public record RoleEntry(String role, String branchId) {}
-    public record OtpRecord(String challengeId, String identifier, String code, Instant expiresAt) {}
+    public record OtpRecord(String challengeId, String identifier, String code, Instant expiresAt, int attempts) {}
     public record HoldRecord(String holdId, String userId, String yardId, String branchId, Instant startsAt, Instant endsAt, long total, Instant expiresAt) {}
+    public enum HoldConsumeStatus { OK, NOT_FOUND, FORBIDDEN, CONFLICT }
+    public record HoldConsumeResult(HoldConsumeStatus status, BookingRecord booking) {}
 
     public record BookingStatusEvent(Instant createdAt, String fromStatus, String toStatus, String reason) {
         public Map<String, Object> toMap() {
@@ -112,6 +121,9 @@ public class AntaStore {
     ) {}
 
     private final JdbcTemplate jdbc;
+    private final TransactionTemplate txTemplate;
+    private final ConcurrentHashMap<String, ReentrantLock> yardLocks = new ConcurrentHashMap<>();
+    private volatile boolean postgresDatabase;
     private final BCryptPasswordEncoder passwordEncoder = new BCryptPasswordEncoder();
     private final ObjectMapper mapper = new ObjectMapper();
     private final String tokenSecret = Optional.ofNullable(System.getenv("TOKEN_SECRET"))
@@ -131,13 +143,15 @@ public class AntaStore {
             rs.getString("status"), Instant.ofEpochMilli(rs.getLong("created_at_ms"))
     );
 
-    public AntaStore(JdbcTemplate jdbc) {
+    public AntaStore(JdbcTemplate jdbc, PlatformTransactionManager txManager) {
         this.jdbc = jdbc;
+        this.txTemplate = new TransactionTemplate(txManager);
     }
 
     @PostConstruct
     @SuppressWarnings("unchecked")
     public void init() {
+        this.postgresDatabase = detectPostgres();
         loadCatalog();
         Long userCount = jdbc.queryForObject("SELECT COUNT(*) FROM app_users", Long.class);
         if (userCount == null || userCount == 0L) {
@@ -477,6 +491,15 @@ public class AntaStore {
         return count != null && count > 0;
     }
 
+    public boolean canManageBranch(UserRecord user, String branchId) {
+        if (user == null) return false;
+        if (hasRole(user.id(), "admin")) return true;
+        return rolesFor(user.id()).stream().anyMatch(r ->
+                ("branch_owner".equalsIgnoreCase(r.role()) || "branch_staff".equalsIgnoreCase(r.role()))
+                        && (r.branchId() == null || (branchId != null && branchId.equals(r.branchId())))
+        );
+    }
+
     @Transactional
     public void grantRole(String userId, String role, String branchId) {
         String bid = (branchId != null && !branchId.isBlank()) ? branchId : "";
@@ -515,18 +538,41 @@ public class AntaStore {
     @Transactional
     public void saveOtpChallenge(String challengeId, String identifier, String code, Instant expiresAt) {
         jdbc.update("DELETE FROM otp_challenges WHERE challenge_id = ?", challengeId);
-        jdbc.update("INSERT INTO otp_challenges(challenge_id, identifier, code, expires_at_ms) VALUES (?, ?, ?, ?)",
+        jdbc.update("INSERT INTO otp_challenges(challenge_id, identifier, code, expires_at_ms, attempts) VALUES (?, ?, ?, ?, 0)",
                 challengeId, identifier, code, expiresAt.toEpochMilli());
     }
 
     public OtpRecord findOtpChallenge(String challengeId) {
         List<OtpRecord> rows = jdbc.query(
-                "SELECT * FROM otp_challenges WHERE challenge_id = ? AND expires_at_ms > ?",
+                "SELECT challenge_id, identifier, code, expires_at_ms, attempts FROM otp_challenges WHERE challenge_id = ? AND expires_at_ms > ?",
                 (rs, i) -> new OtpRecord(rs.getString("challenge_id"), rs.getString("identifier"),
-                        rs.getString("code"), Instant.ofEpochMilli(rs.getLong("expires_at_ms"))),
+                        rs.getString("code"), Instant.ofEpochMilli(rs.getLong("expires_at_ms")), rs.getInt("attempts")),
                 challengeId, Instant.now().toEpochMilli()
         );
         return rows.isEmpty() ? null : rows.get(0);
+    }
+
+    @Transactional
+    public boolean consumeOtpChallenge(String challengeId) {
+        int deleted = jdbc.update("DELETE FROM otp_challenges WHERE challenge_id = ?", challengeId);
+        return deleted > 0;
+    }
+
+    /** Increments failed attempts and invalidates the OTP challenge once maxAttempts is reached. Returns true if locked out. */
+    @Transactional
+    public boolean recordFailedOtpAttempt(String challengeId, int maxAttempts) {
+        jdbc.update("UPDATE otp_challenges SET attempts = attempts + 1 WHERE challenge_id = ?", challengeId);
+        List<Integer> counts = jdbc.query(
+                "SELECT attempts FROM otp_challenges WHERE challenge_id = ?",
+                (rs, i) -> rs.getInt("attempts"),
+                challengeId
+        );
+        if (counts.isEmpty()) return true;
+        if (counts.get(0) >= maxAttempts) {
+            jdbc.update("DELETE FROM otp_challenges WHERE challenge_id = ?", challengeId);
+            return true;
+        }
+        return false;
     }
 
     @Transactional
@@ -536,13 +582,42 @@ public class AntaStore {
     }
 
     @Transactional
-    public boolean consumeVerificationToken(String token) {
-        if (token == null || token.isBlank()) return false;
-        int deleted = jdbc.update("DELETE FROM verification_tokens WHERE token = ? AND expires_at_ms > ?", token, Instant.now().toEpochMilli());
+    public boolean consumeVerificationToken(String token, String identifier) {
+        if (token == null || token.isBlank() || identifier == null || identifier.isBlank()) return false;
+        int deleted = jdbc.update(
+                "DELETE FROM verification_tokens WHERE token = ? AND LOWER(identifier) = LOWER(?) AND expires_at_ms > ?",
+                token, identifier.trim(), Instant.now().toEpochMilli()
+        );
         return deleted > 0;
     }
 
     // ---- Holds, Bookings, Blocks & Payment Intents ----
+
+    private boolean detectPostgres() {
+        DataSource ds = jdbc.getDataSource();
+        if (ds == null) return false;
+        try (Connection conn = ds.getConnection()) {
+            String product = conn.getMetaData().getDatabaseProductName();
+            return product != null && product.toLowerCase(Locale.ROOT).contains("postgresql");
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private <T> T withYardLock(String yardId, Function<TransactionStatus, T> action) {
+        ReentrantLock jvmLock = yardLocks.computeIfAbsent(yardId, k -> new ReentrantLock());
+        jvmLock.lock();
+        try {
+            return txTemplate.execute(status -> {
+                if (postgresDatabase) {
+                    jdbc.queryForObject("SELECT pg_advisory_xact_lock(hashtext(?))", Object.class, yardId);
+                }
+                return action.apply(status);
+            });
+        } finally {
+            jvmLock.unlock();
+        }
+    }
 
     public boolean isSlotTaken(String yardId, Instant start, Instant end, Instant now) {
         long s = start.toEpochMilli();
@@ -566,16 +641,23 @@ public class AntaStore {
         return holdHits != null && holdHits > 0;
     }
 
-    public void saveHold(HoldRecord hold) {
-        jdbc.update(
-                "INSERT INTO booking_holds(hold_id, user_id, yard_id, branch_id, starts_at_ms, ends_at_ms, total, expires_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                hold.holdId(), hold.userId(), hold.yardId(), hold.branchId(),
-                hold.startsAt().toEpochMilli(), hold.endsAt().toEpochMilli(), hold.total(), hold.expiresAt().toEpochMilli()
-        );
+    /** Atomically checks slot availability and inserts a hold under a per-yard transactional lock. */
+    public boolean trySaveHold(HoldRecord hold, Instant now) {
+        Boolean saved = withYardLock(hold.yardId(), status -> {
+            if (isSlotTaken(hold.yardId(), hold.startsAt(), hold.endsAt(), now)) {
+                return Boolean.FALSE;
+            }
+            jdbc.update(
+                    "INSERT INTO booking_holds(hold_id, user_id, yard_id, branch_id, starts_at_ms, ends_at_ms, total, expires_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    hold.holdId(), hold.userId(), hold.yardId(), hold.branchId(),
+                    hold.startsAt().toEpochMilli(), hold.endsAt().toEpochMilli(), hold.total(), hold.expiresAt().toEpochMilli()
+            );
+            return Boolean.TRUE;
+        });
+        return Boolean.TRUE.equals(saved);
     }
 
-    @Transactional
-    public HoldRecord consumeHold(String holdId) {
+    public HoldRecord findActiveHold(String holdId, Instant now) {
         List<HoldRecord> rows = jdbc.query(
                 "SELECT * FROM booking_holds WHERE hold_id = ? AND expires_at_ms > ?",
                 (rs, i) -> new HoldRecord(
@@ -583,15 +665,56 @@ public class AntaStore {
                         Instant.ofEpochMilli(rs.getLong("starts_at_ms")), Instant.ofEpochMilli(rs.getLong("ends_at_ms")),
                         rs.getLong("total"), Instant.ofEpochMilli(rs.getLong("expires_at_ms"))
                 ),
-                holdId, Instant.now().toEpochMilli()
+                holdId, now.toEpochMilli()
         );
-        if (rows.isEmpty()) return null;
-        jdbc.update("DELETE FROM booking_holds WHERE hold_id = ?", holdId);
-        return rows.get(0);
+        return rows.isEmpty() ? null : rows.get(0);
+    }
+
+    /**
+     * Atomically verifies hold ownership, consumes the hold exactly once, re-checks slot conflicts
+     * under the per-yard transactional lock, and inserts the booking.
+     */
+    public HoldConsumeResult createBookingFromHold(String holdId, String userId, Function<HoldRecord, BookingRecord> bookingFactory) {
+        Instant now = Instant.now();
+        HoldRecord peek = findActiveHold(holdId, now);
+        if (peek == null) {
+            return new HoldConsumeResult(HoldConsumeStatus.NOT_FOUND, null);
+        }
+        if (!peek.userId().equals(userId)) {
+            return new HoldConsumeResult(HoldConsumeStatus.FORBIDDEN, null);
+        }
+        return withYardLock(peek.yardId(), status -> {
+            Instant lockNow = Instant.now();
+            HoldRecord current = findActiveHold(holdId, lockNow);
+            if (current == null) {
+                return new HoldConsumeResult(HoldConsumeStatus.NOT_FOUND, null);
+            }
+            if (!current.userId().equals(userId)) {
+                return new HoldConsumeResult(HoldConsumeStatus.FORBIDDEN, null);
+            }
+            int deleted = jdbc.update(
+                    "DELETE FROM booking_holds WHERE hold_id = ? AND user_id = ? AND expires_at_ms > ?",
+                    holdId, userId, lockNow.toEpochMilli()
+            );
+            if (deleted == 0) {
+                return new HoldConsumeResult(HoldConsumeStatus.NOT_FOUND, null);
+            }
+            if (isSlotTaken(current.yardId(), current.startsAt(), current.endsAt(), lockNow)) {
+                status.setRollbackOnly();
+                return new HoldConsumeResult(HoldConsumeStatus.CONFLICT, null);
+            }
+            BookingRecord record = bookingFactory.apply(current);
+            insertBookingInternal(record);
+            return new HoldConsumeResult(HoldConsumeStatus.OK, record);
+        });
     }
 
     @Transactional
     public void saveNewBooking(BookingRecord b) {
+        insertBookingInternal(b);
+    }
+
+    private void insertBookingInternal(BookingRecord b) {
         jdbc.update(
                 """
                 INSERT INTO bookings(id, user_id, branch_id, yard_id, branch_name, branch_address, branch_image,
@@ -1052,7 +1175,7 @@ public class AntaStore {
         if (dot <= 0) return null;
         String payload = token.substring(0, dot);
         String sig = token.substring(dot + 1);
-        if (!hmacSha256(payload).equals(sig)) return null;
+        if (!MessageDigest.isEqual(hmacSha256(payload).getBytes(StandardCharsets.UTF_8), sig.getBytes(StandardCharsets.UTF_8))) return null;
         try {
             byte[] decoded = Base64.getUrlDecoder().decode(payload);
             Map<String, Object> claims = mapper.readValue(decoded, new TypeReference<>() {});

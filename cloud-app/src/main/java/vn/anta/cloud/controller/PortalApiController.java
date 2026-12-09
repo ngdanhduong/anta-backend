@@ -785,10 +785,6 @@ public class PortalApiController {
     }
 
     private boolean canManageBranch(AntaStore.UserRecord user, String branchId) {
-        if (store.hasRole(user.id(), "admin")) return true;
-        return store.rolesFor(user.id()).stream().anyMatch(r ->
-                ("branch_owner".equalsIgnoreCase(r.role()) || "branch_staff".equalsIgnoreCase(r.role()))
-                        && (r.branchId() == null || branchId.equals(r.branchId()))
-        );
+        return store.canManageBranch(user, branchId);
     }
 }
