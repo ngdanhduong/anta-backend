@@ -13,3 +13,4 @@ secrets/
 **/target/
 **/.idea/
 *.iml
+.anta-data/

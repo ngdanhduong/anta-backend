@@ -1,12 +1,16 @@
 FROM maven:3.9-eclipse-temurin-21-alpine AS build
 WORKDIR /build
-COPY pom.xml .
-RUN mvn -B dependency:go-offline
-COPY src ./src
-RUN mvn -B package -DskipTests
+COPY api-gateway/pom.xml ./api-gateway/pom.xml
+COPY frontend ./frontend
+RUN mvn -B -f api-gateway/pom.xml dependency:go-offline
+COPY api-gateway/src ./api-gateway/src
+RUN mvn -B -f api-gateway/pom.xml package -DskipTests
 
 FROM eclipse-temurin:21-jre-alpine
 WORKDIR /app
-COPY --from=build /build/target/*.jar app.jar
+COPY --from=build /build/api-gateway/target/*.jar app.jar
+ENV PORT=8080
 EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD wget -qO- http://127.0.0.1:${PORT}/actuator/health >/dev/null 2>&1 || exit 1
 ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75.0", "-jar", "app.jar"]
