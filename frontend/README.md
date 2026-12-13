@@ -1,37 +1,16 @@
-# PHÂN HỆ GIAO DIỆN WEB (FRONTEND) - ANTA SPORTS PLATFORM
+# Anta Sports Web Portal (React + Vite + Tailwind CSS)
 
-Thư mục `frontend/` chứa toàn bộ các giao diện người dùng trên nền tảng Web chính thức của dự án **Anta**:
+Giao diện quản trị & vận hành sân thể thao cho cụm Microservices **Anta Sports**.
 
----
-
-## 📂 Cấu trúc thư mục
-
+## Chạy môi trường phát triển (Dev)
+```bash
+npm install
+npm run dev
 ```
-frontend/
-├── index.html                   # Trang điều hướng tập trung vào 2 cổng Web Anta
-├── admin/                       # Cổng Quản Trị Hệ Thống (Anta Admin Portal)
-│   ├── index.html               # Giao diện đăng nhập & quản trị tài khoản, cơ sở
-│   ├── app.js                   # Logic xử lý gọi API Quản trị (/api/v1)
-│   └── style.css                # Style giao diện Quản trị
-│
-└── owner/                       # Cổng Dành Cho Chủ Sân (Anta Venue Owner Portal)
-    ├── index.html               # Giao diện vận hành lịch sân, duyệt đơn, check-in
-    ├── app.js                   # Logic xử lý gọi API Kênh chủ sân (/api/v1/owner/*)
-    └── style.css                # Style giao diện Kênh chủ sân
+Truy cập `http://localhost:5173/portal` (Vite tự động proxy `/api/v1` sang API Gateway tại `http://localhost:8080`).
+
+## Build tích hợp vào API Gateway
+```bash
+npm run build
 ```
-
----
-
-## 🚀 Hướng dẫn mở và sử dụng
-
-* Mở file `frontend/index.html` trong trình duyệt.
-* Hoặc truy cập trực tiếp:
-  - **Quản trị Anta:** [frontend/admin/index.html](admin/index.html)
-  - **Kênh Chủ sân Anta:** [frontend/owner/index.html](owner/index.html)
-
----
-
-## 🌐 Kết nối API Microservices
-
-Tất cả các trang Web khi gửi nhận dữ liệu động đều kết nối qua **API Gateway** tại:
-* **API Gateway URL**: `http://localhost:8080/api/v1`
+Thư mục `dist/` sẽ tự động được Maven (`api-gateway/pom.xml`) hoặc `api-gateway/Dockerfile` đóng gói vào JAR của API Gateway tại cổng `8080`.

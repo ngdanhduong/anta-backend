@@ -1,7 +1,14 @@
+FROM node:22-alpine AS web-build
+WORKDIR /web
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci
+COPY frontend ./
+RUN npm run build
+
 FROM maven:3.9-eclipse-temurin-21-alpine AS build
 WORKDIR /build
 COPY api-gateway/pom.xml ./api-gateway/pom.xml
-COPY frontend ./frontend
+COPY --from=web-build /web/dist ./frontend/dist
 RUN mvn -B -f api-gateway/pom.xml dependency:go-offline
 COPY api-gateway/src ./api-gateway/src
 RUN mvn -B -f api-gateway/pom.xml package -DskipTests

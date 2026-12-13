@@ -14,7 +14,7 @@ backend/
 ├── yard-service/              # Danh mục chi nhánh/sân, lịch trống, duyệt sân mới, Azure Blob (cổng 8081/8082, DB: anta_yard)
 ├── booking-service/           # Hold slot nguyên tử, đặt sân, OpenFeign gọi Yard/Auth (cổng 8083, DB: anta_booking)
 ├── payment-service/           # Payment intents, xác nhận thanh toán, hoàn tiền (cổng 8084, DB: anta_payment)
-├── frontend/                  # Web Portals tĩnh (/portal/, /owner/, /admin/) được bundle vào api-gateway
+├── frontend/                  # Web Portals React 18 + Vite + Tailwind (/portal/, /owner/, /admin/) được build & bundle vào api-gateway
 ├── infra/
 │   └── postgres-init-dbs.sql  # Script khởi tạo 4 PostgreSQL DB độc lập cho Docker Compose
 ├── scripts/
@@ -47,7 +47,11 @@ docker compose up -d --build
 
 ### Cách 2: Chạy trực tiếp bằng Maven / Java 21 (không cần Docker)
 ```powershell
-# Build & test từng service
+# 1. Build React Web Portal (bắt buộc trước khi đóng gói api-gateway)
+npm --prefix frontend ci
+npm --prefix frontend run build
+
+# 2. Build & test từng service
 mvn -f service-registry/pom.xml clean package
 mvn -f auth-service/pom.xml clean package
 mvn -f yard-service/pom.xml clean package
@@ -57,6 +61,11 @@ mvn -f api-gateway/pom.xml clean package
 
 # Hoặc khởi động nhanh cụm 7 tiến trình (dùng H2 file DB trong .anta-data/)
 .\scripts\demo-cluster.ps1
+```
+
+### Phát triển giao diện Web (React + Vite HMR)
+```powershell
+npm --prefix frontend run dev   # http://localhost:5173 (proxy /api/v1 -> http://localhost:8080)
 ```
 
 ---

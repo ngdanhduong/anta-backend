@@ -4,7 +4,7 @@ param(
     [string]$Action = "status"
 )
 
-$Root = "D:\hdv\backend"
+$Root = Split-Path -Parent $PSScriptRoot
 $DataDir = Join-Path $Root ".anta-data"
 if (-not (Test-Path $DataDir)) { New-Item -ItemType Directory -Path $DataDir | Out-Null }
 

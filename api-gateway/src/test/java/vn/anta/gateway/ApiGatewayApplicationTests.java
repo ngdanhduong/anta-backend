@@ -4,13 +4,16 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.core.io.ClassPathResource;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
 import vn.anta.gateway.controller.GatewayRoutingController;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.forwardedUrl;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -45,6 +48,9 @@ class ApiGatewayApplicationTests {
 
     @Test
     void gatewayInfoPortalAndAdminStatsAuthWork() throws Exception {
+        assertTrue(new ClassPathResource("static/index.html").exists(),
+                "React frontend must be built into frontend/dist before packaging api-gateway");
+
         mockMvc.perform(get("/api/v1/gateway/info"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.architecture").value("microservices"));
@@ -53,6 +59,15 @@ class ApiGatewayApplicationTests {
                 .andExpect(status().isUnauthorized());
 
         mockMvc.perform(get("/portal/"))
-                .andExpect(status().isOk());
+                .andExpect(status().isOk())
+                .andExpect(forwardedUrl("/index.html"));
+
+        mockMvc.perform(get("/owner/"))
+                .andExpect(status().isOk())
+                .andExpect(forwardedUrl("/index.html"));
+
+        mockMvc.perform(get("/admin/"))
+                .andExpect(status().isOk())
+                .andExpect(forwardedUrl("/index.html"));
     }
 }
