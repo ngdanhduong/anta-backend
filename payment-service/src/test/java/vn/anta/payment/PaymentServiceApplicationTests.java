@@ -36,6 +36,9 @@ class PaymentServiceApplicationTests {
                 .andExpect(status().isNotFound())
                 .andExpect(jsonPath("$.error.code").value("DEV_ENDPOINT_DISABLED"));
 
+        mockMvc.perform(post("/api/v1/payment-intents/pi-1/demo-pay"))
+                .andExpect(status().isUnauthorized());
+
         mockMvc.perform(get("/internal/stats"))
                 .andExpect(status().isForbidden());
 

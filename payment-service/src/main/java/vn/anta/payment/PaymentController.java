@@ -22,6 +22,9 @@ public class PaymentController {
     @Value("${spring.application.name:PAYMENT-SERVICE}")
     private String serviceName;
 
+    @Value("${anta.demo-payment.enabled:true}")
+    private boolean demoPaymentEnabled;
+
     private final PaymentStore store;
     private final MeshClients mesh;
     private final DevToolsGuard devTools;
@@ -72,8 +75,44 @@ public class PaymentController {
         data.put("status", "CREATED");
         data.put("amount", amount);
         data.put("checkoutUrl", null);
-        data.put("sandbox", devTools.isEnabled());
+        data.put("sandbox", devTools.isEnabled() || demoPaymentEnabled);
         return ResponseEntity.ok(Map.of("data", data));
+    }
+
+    @PostMapping("/payment-intents/{intentId}/demo-pay")
+    public ResponseEntity<Map<String, Object>> settleDemoPayment(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String auth,
+            @PathVariable String intentId
+    ) {
+        if (!demoPaymentEnabled) {
+            return PaymentStore.error(HttpStatus.NOT_FOUND, "DEMO_PAYMENT_DISABLED", "Thanh toán demo đã bị tắt trên môi trường này");
+        }
+        MeshClients.AuthPrincipal user = mesh.resolveUser(auth);
+        if (user == null) return PaymentStore.unauthorized();
+
+        PaymentStore.PaymentIntentRecord intent = store.findPaymentIntent(intentId);
+        if (intent == null) return PaymentStore.error(HttpStatus.NOT_FOUND, "NOT_FOUND", "Không tìm thấy giao dịch thanh toán");
+        if (!intent.userId().equals(user.id()) && !user.admin()) {
+            return PaymentStore.error(HttpStatus.FORBIDDEN, "FORBIDDEN", "Bạn không có quyền xác nhận giao dịch này");
+        }
+        if ("SUCCEEDED".equals(intent.status())) {
+            return PaymentStore.error(HttpStatus.CONFLICT, "ALREADY_PAID", "Giao dịch này đã được thanh toán");
+        }
+
+        Map<String, Object> booking = mesh.fetchBooking(intent.bookingId());
+        if (booking == null || !"PENDING_PAYMENT".equals(Objects.toString(booking.get("status"), ""))) {
+            return PaymentStore.error(HttpStatus.CONFLICT, "INVALID_STATUS", "Đơn đặt sân không còn ở trạng thái chờ thanh toán");
+        }
+
+        store.savePaymentIntent(new PaymentStore.PaymentIntentRecord(
+                intent.id(), intent.bookingId(), intent.userId(), intent.amount(), "SUCCEEDED", intent.refundStatus(), Instant.now()
+        ));
+        mesh.updateBookingStatus(intent.bookingId(), "CONFIRMED", "Thanh toán demo thành công");
+        return ResponseEntity.ok(Map.of("data", Map.of(
+                "outcome", "SUCCEEDED",
+                "bookingId", intent.bookingId(),
+                "amount", intent.amount()
+        )));
     }
 
     @PostMapping("/dev/payment-intents/{intentId}/pay")
