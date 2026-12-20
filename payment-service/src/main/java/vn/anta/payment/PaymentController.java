@@ -3,12 +3,17 @@ package vn.anta.payment;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import vn.anta.payment.client.MeshClients;
 import vn.anta.payment.security.DevToolsGuard;
 import vn.anta.payment.store.PaymentStore;
 
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+import java.nio.charset.StandardCharsets;
+import java.text.NumberFormat;
 import java.time.Instant;
 import java.util.*;
 
@@ -24,6 +29,9 @@ public class PaymentController {
 
     @Value("${anta.demo-payment.enabled:true}")
     private boolean demoPaymentEnabled;
+
+    @Value("${anta.public-gateway-url:https://anta-api.wittysand-bcfaec03.eastasia.azurecontainerapps.io}")
+    private String publicGatewayUrl;
 
     private final PaymentStore store;
     private final MeshClients mesh;
@@ -74,9 +82,215 @@ public class PaymentController {
         data.put("id", intentId);
         data.put("status", "CREATED");
         data.put("amount", amount);
-        data.put("checkoutUrl", null);
+        String checkoutUrl = null;
+        if (demoPaymentEnabled && publicGatewayUrl != null && !publicGatewayUrl.isBlank()) {
+            String base = publicGatewayUrl.trim().replaceAll("/+$", "");
+            String sig = signCheckout(intentId, bookingId, amount);
+            checkoutUrl = base + "/api/v1/payment-intents/" + intentId + "/demo-checkout?sig=" + sig;
+        }
+        data.put("checkoutUrl", checkoutUrl);
         data.put("sandbox", devTools.isEnabled() || demoPaymentEnabled);
         return ResponseEntity.ok(Map.of("data", data));
+    }
+
+    @GetMapping(value = "/payment-intents/{intentId}/demo-checkout", produces = "text/html;charset=UTF-8")
+    public ResponseEntity<String> renderDemoCheckoutPage(
+            @PathVariable String intentId,
+            @RequestParam(value = "sig", required = false) String sig
+    ) {
+        if (!demoPaymentEnabled) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                    .contentType(MediaType.parseMediaType("text/html;charset=UTF-8"))
+                    .body(errorHtml("Thanh toán demo đã tắt", "Chức năng thanh toán demo hiện không khả dụng trên máy chủ này."));
+        }
+        PaymentStore.PaymentIntentRecord intent = store.findPaymentIntent(intentId);
+        if (intent == null) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                    .contentType(MediaType.parseMediaType("text/html;charset=UTF-8"))
+                    .body(errorHtml("Không tìm thấy giao dịch", "Giao dịch thanh toán không tồn tại hoặc đã hết hạn."));
+        }
+        if (!verifyCheckoutSig(intent, sig)) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                    .contentType(MediaType.parseMediaType("text/html;charset=UTF-8"))
+                    .body(errorHtml("Liên kết không hợp lệ", "Chữ ký xác thực của liên kết thanh toán không đúng."));
+        }
+
+        Map<String, Object> booking = mesh.fetchBooking(intent.bookingId());
+        String bookingStatus = booking != null ? Objects.toString(booking.get("status"), "") : "";
+        boolean alreadyPaid = "SUCCEEDED".equals(intent.status()) || "CONFIRMED".equals(bookingStatus);
+        boolean payable = !alreadyPaid && "PENDING_PAYMENT".equals(bookingStatus);
+
+        String amountText = NumberFormat.getNumberInstance(Locale.forLanguageTag("vi-VN")).format(intent.amount()) + " ₫";
+        String shortOrder = escapeHtml(intent.bookingId());
+        String safeIntentId = escapeHtml(intent.id());
+        String safeSig = escapeHtml(sig != null ? sig.trim() : "");
+
+        String stateBlock;
+        if (alreadyPaid) {
+            stateBlock = """
+                    <div class="banner ok">✅ Giao dịch này đã thanh toán demo thành công! Bạn có thể quay lại ứng dụng Anta Sports.</div>
+                    """;
+        } else if (!payable) {
+            stateBlock = """
+                    <div class="banner warn">⚠️ Đơn đặt sân không còn ở trạng thái chờ thanh toán (trạng thái hiện tại: %s).</div>
+                    """.formatted(escapeHtml(bookingStatus.isEmpty() ? "KHÔNG XÁC ĐỊNH" : bookingStatus));
+        } else {
+            stateBlock = """
+                    <div id="statusBox" class="banner info">Chế độ thanh toán Demo: không trừ tiền thật. Bấm nút bên dưới để xác nhận đơn đặt sân ngay.</div>
+                    <button id="payBtn" class="btn-primary" onclick="confirmDemoPay()">Xác nhận thanh toán demo (%s)</button>
+                    """.formatted(escapeHtml(amountText));
+        }
+
+        String html = """
+                <!doctype html>
+                <html lang="vi">
+                <head>
+                  <meta charset="UTF-8" />
+                  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+                  <title>Thanh toán Demo — Anta Sports</title>
+                  <style>
+                    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }
+                    body { margin: 0; background: #f1f5f9; color: #0f172a; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 18px; }
+                    .card { width: 100%%; max-width: 420px; background: #ffffff; border-radius: 20px; box-shadow: 0 12px 32px rgba(15,23,42,0.10); overflow: hidden; }
+                    .head { background: linear-gradient(135deg, #0d9488, #059669); color: #fff; padding: 22px 20px; }
+                    .badge { display: inline-block; background: rgba(255,255,255,0.2); padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; letter-spacing: 0.4px; }
+                    .head h1 { margin: 10px 0 4px; font-size: 21px; }
+                    .head p { margin: 0; font-size: 13px; opacity: 0.92; }
+                    .body { padding: 20px; }
+                    .row { display: flex; justify-content: space-between; align-items: center; padding: 10px 0; border-bottom: 1px solid #e2e8f0; font-size: 14px; }
+                    .row:last-of-type { border-bottom: none; }
+                    .lbl { color: #64748b; }
+                    .val { font-weight: 700; color: #0f172a; text-align: right; }
+                    .amount { font-size: 22px; color: #059669; }
+                    .banner { margin: 16px 0; padding: 12px 14px; border-radius: 12px; font-size: 13.5px; line-height: 1.45; }
+                    .banner.info { background: #ecfdf5; color: #065f46; border: 1px solid #a7f3d0; }
+                    .banner.ok { background: #dcfce7; color: #166534; border: 1px solid #86efac; font-weight: 600; }
+                    .banner.warn { background: #fef3c7; color: #92400e; border: 1px solid #fde68a; }
+                    .banner.err { background: #fee2e2; color: #991b1b; border: 1px solid #fecaca; }
+                    .btn-primary { width: 100%%; border: none; border-radius: 14px; padding: 15px 16px; background: #059669; color: #fff; font-size: 16px; font-weight: 700; cursor: pointer; }
+                    .btn-primary:disabled { opacity: 0.6; cursor: not-allowed; }
+                    .hint { margin-top: 14px; text-align: center; font-size: 12.5px; color: #64748b; }
+                  </style>
+                </head>
+                <body>
+                  <div class="card">
+                    <div class="head">
+                      <span class="badge">ANTA PAY · DEMO MODE</span>
+                      <h1>Cổng thanh toán demo</h1>
+                      <p>Xác nhận giao dịch đặt sân thể thao trực tuyến</p>
+                    </div>
+                    <div class="body">
+                      <div class="row"><span class="lbl">Mã đơn đặt sân</span><span class="val">%s</span></div>
+                      <div class="row"><span class="lbl">Mã giao dịch</span><span class="val">%s</span></div>
+                      <div class="row"><span class="lbl">Phương thức</span><span class="val">Thanh toán Demo</span></div>
+                      <div class="row"><span class="lbl">Tổng thanh toán</span><span class="val amount">%s</span></div>
+                      %s
+                      <div class="hint">Sau khi xác nhận thành công, hãy quay lại ứng dụng Anta Sports — trạng thái đơn sẽ tự động cập nhật.</div>
+                    </div>
+                  </div>
+                  <script>
+                    async function confirmDemoPay() {
+                      const btn = document.getElementById('payBtn');
+                      const box = document.getElementById('statusBox');
+                      if (!btn) return;
+                      btn.disabled = true;
+                      btn.textContent = 'Đang xử lý thanh toán demo...';
+                      try {
+                        const res = await fetch('/api/v1/payment-intents/%s/demo-checkout/confirm?sig=%s', { method: 'POST' });
+                        const json = await res.json().catch(() => ({}));
+                        if (res.ok && json.data && json.data.outcome === 'SUCCEEDED') {
+                          box.className = 'banner ok';
+                          box.textContent = '✅ Thanh toán demo thành công! Đơn ' + '%s' + ' đã được xác nhận. Hãy quay lại ứng dụng Anta Sports.';
+                          btn.textContent = 'Đã thanh toán thành công';
+                        } else {
+                          const msg = (json.error && json.error.message) ? json.error.message : ('HTTP ' + res.status);
+                          box.className = 'banner err';
+                          box.textContent = '❌ Không thể xác nhận: ' + msg;
+                          btn.disabled = false;
+                          btn.textContent = 'Thử thanh toán lại';
+                        }
+                      } catch (e) {
+                        box.className = 'banner err';
+                        box.textContent = '❌ Lỗi kết nối máy chủ: ' + e.message;
+                        btn.disabled = false;
+                        btn.textContent = 'Thử thanh toán lại';
+                      }
+                    }
+                  </script>
+                </body>
+                </html>
+                """.formatted(shortOrder, safeIntentId, escapeHtml(amountText), stateBlock, safeIntentId, safeSig, shortOrder);
+
+        return ResponseEntity.ok()
+                .contentType(MediaType.parseMediaType("text/html;charset=UTF-8"))
+                .body(html);
+    }
+
+    @PostMapping("/payment-intents/{intentId}/demo-checkout/confirm")
+    public ResponseEntity<Map<String, Object>> confirmDemoCheckout(
+            @PathVariable String intentId,
+            @RequestParam(value = "sig", required = false) String sig
+    ) {
+        if (!demoPaymentEnabled) {
+            return PaymentStore.error(HttpStatus.NOT_FOUND, "DEMO_PAYMENT_DISABLED", "Thanh toán demo đã bị tắt trên môi trường này");
+        }
+        PaymentStore.PaymentIntentRecord intent = store.findPaymentIntent(intentId);
+        if (intent == null) return PaymentStore.error(HttpStatus.NOT_FOUND, "NOT_FOUND", "Không tìm thấy giao dịch thanh toán");
+        if (!verifyCheckoutSig(intent, sig)) {
+            return PaymentStore.error(HttpStatus.FORBIDDEN, "INVALID_SIGNATURE", "Chữ ký xác thực không hợp lệ");
+        }
+        if ("SUCCEEDED".equals(intent.status())) {
+            return ResponseEntity.ok(Map.of("data", Map.of(
+                    "outcome", "SUCCEEDED",
+                    "bookingId", intent.bookingId(),
+                    "amount", intent.amount()
+            )));
+        }
+
+        Map<String, Object> booking = mesh.fetchBooking(intent.bookingId());
+        if (booking == null || !"PENDING_PAYMENT".equals(Objects.toString(booking.get("status"), ""))) {
+            return PaymentStore.error(HttpStatus.CONFLICT, "INVALID_STATUS", "Đơn đặt sân không còn ở trạng thái chờ thanh toán");
+        }
+
+        store.savePaymentIntent(new PaymentStore.PaymentIntentRecord(
+                intent.id(), intent.bookingId(), intent.userId(), intent.amount(), "SUCCEEDED", intent.refundStatus(), Instant.now()
+        ));
+        mesh.updateBookingStatus(intent.bookingId(), "CONFIRMED", "Thanh toán demo thành công");
+        return ResponseEntity.ok(Map.of("data", Map.of(
+                "outcome", "SUCCEEDED",
+                "bookingId", intent.bookingId(),
+                "amount", intent.amount()
+        )));
+    }
+
+    private String signCheckout(String intentId, String bookingId, long amount) {
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            String key = devTools.internalKey().isEmpty() ? "anta-demo-checkout-fallback" : devTools.internalKey();
+            mac.init(new SecretKeySpec(key.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+            String payload = intentId + "|" + bookingId + "|" + amount;
+            byte[] raw = mac.doFinal(payload.getBytes(StandardCharsets.UTF_8));
+            return Base64.getUrlEncoder().withoutPadding().encodeToString(raw);
+        } catch (Exception ex) {
+            throw new IllegalStateException("Cannot sign demo checkout URL", ex);
+        }
+    }
+
+    private boolean verifyCheckoutSig(PaymentStore.PaymentIntentRecord intent, String providedSig) {
+        if (providedSig == null || providedSig.isBlank()) return false;
+        String expected = signCheckout(intent.id(), intent.bookingId(), intent.amount());
+        return DevToolsGuard.constantTimeEquals(expected, providedSig.trim());
+    }
+
+    private static String escapeHtml(String s) {
+        if (s == null) return "";
+        return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;");
+    }
+
+    private static String errorHtml(String title, String message) {
+        return "<!doctype html><html lang=\"vi\"><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>"
+                + escapeHtml(title) + "</title></head><body style=\"font-family:sans-serif;padding:24px;background:#f8fafc;color:#0f172a\"><h2>"
+                + escapeHtml(title) + "</h2><p>" + escapeHtml(message) + "</p></body></html>";
     }
 
     @PostMapping("/payment-intents/{intentId}/demo-pay")

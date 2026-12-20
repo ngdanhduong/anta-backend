@@ -39,6 +39,12 @@ class PaymentServiceApplicationTests {
         mockMvc.perform(post("/api/v1/payment-intents/pi-1/demo-pay"))
                 .andExpect(status().isUnauthorized());
 
+        mockMvc.perform(get("/api/v1/payment-intents/pi-nonexistent/demo-checkout?sig=invalid"))
+                .andExpect(status().isNotFound());
+
+        mockMvc.perform(post("/api/v1/payment-intents/pi-nonexistent/demo-checkout/confirm?sig=invalid"))
+                .andExpect(status().isNotFound());
+
         mockMvc.perform(get("/internal/stats"))
                 .andExpect(status().isForbidden());
 
